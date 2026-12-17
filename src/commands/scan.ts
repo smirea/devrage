@@ -84,6 +84,10 @@ const MONTH_LABELS = [
 const RAGE_COLORS = ["\x1b[38;5;52m", "\x1b[38;5;88m", "\x1b[38;5;160m", "\x1b[38;5;196m"];
 
 function createSpinner(messages = SPINNER_MESSAGES) {
+  if (!process.stdout.isTTY) {
+    const noop = () => {};
+    return { start: noop, update: noop, stop: noop };
+  }
   let messageIdx = 0;
   let dotCount = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -212,71 +216,32 @@ interface YearGridData {
   maxSwears: number;
 }
 
-function parseArgs(args: string[], command: "scan" | "slop" = "scan"): ScanOptions {
+const COMMAND_DESCRIPTIONS = {
+  scan: "scan sessions for profanity",
+  slop: "scan coding-agent responses for AI-isms",
+  cost: "show API-equivalent coding agent cost",
+};
+
+function parseArgs(
+  args: string[],
+  command: keyof typeof COMMAND_DESCRIPTIONS = "scan",
+): ScanOptions {
   const options: ScanOptions = {};
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--agent" || arg === "-a") {
-      options.agent = args[++i];
-    } else if (arg === "--since" || arg === "-s") {
-      const val = args[++i];
-      if (val) {
-        setAbsoluteSince(options, val);
+    if (arg === "--agent" || arg === "-a" || arg === "--since" || arg === "-s") {
+      const value = args[++i];
+      if (!value?.trim() || value.startsWith("-")) {
+        throw new Error(`${arg} requires a value`);
       }
-    } else if (arg === "--day" || arg === "--days") {
-      const parsed = readOptionalDaysArg(args, i);
-      setRelativeRange(options, parsed.days);
-      if (parsed.consumed) {
-        i++;
-      }
-    } else if (arg === "--week") {
-      setRelativeRange(options, 7);
-    } else if (arg === "--month") {
-      setRelativeRange(options, 30);
-    } else if (arg === "--help" || arg === "-h") {
-      if (command === "slop") {
-        console.log(`devrage slop — scan coding-agent responses for AI-isms
-
-Options:
-  --agent, -a <name>   Scan only a specific agent (claude, codex, cursor, grok, opencode, amp, cline, pi, t3code, zed)
-  --since, -s <date>   Only scan responses after this date (ISO 8601)
-  --day, --days [n]    Only scan the last n days (default: 1)
-  --week               Only scan the last 7 days
-  --month              Only scan the last 30 days
-  --help, -h           Show this help`);
+      if (arg === "--agent" || arg === "-a") {
+        options.agent = value;
       } else {
-        console.log(`devrage scan — scan sessions for profanity
-
-Options:
-  --agent, -a <name>   Scan only a specific agent (claude, codex, cursor, grok, opencode, amp, cline, pi, t3code, zed)
-  --since, -s <date>   Only scan messages after this date (ISO 8601)
-  --day, --days [n]    Only scan the last n days (default: 1)
-  --week               Only scan the last 7 days
-  --month              Only scan the last 30 days
-  --help, -h           Show this help`);
+        setAbsoluteSince(options, value);
       }
-      process.exit(0);
-    }
-  }
-
-  return options;
-}
-
-function parseCostArgs(args: string[]): ScanOptions {
-  const options: ScanOptions = {};
-
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--agent" || arg === "-a") {
-      options.agent = args[++i];
-    } else if (arg === "--refresh-prices") {
+    } else if (arg === "--refresh-prices" && command === "cost") {
       options.refreshPrices = true;
-    } else if (arg === "--since" || arg === "-s") {
-      const val = args[++i];
-      if (val) {
-        setAbsoluteSince(options, val);
-      }
     } else if (arg === "--day" || arg === "--days") {
       const parsed = readOptionalDaysArg(args, i);
       setRelativeRange(options, parsed.days);
@@ -288,20 +253,23 @@ function parseCostArgs(args: string[]): ScanOptions {
     } else if (arg === "--month") {
       setRelativeRange(options, 30);
     } else if (arg === "--help" || arg === "-h") {
-      console.log(`devrage cost — show API-equivalent coding agent cost
-
-Usage:
-  devrage cost [options]
+      const agents = allAdapters().filter((agent) => command !== "cost" || agent.usage);
+      const refresh =
+        command === "cost" ? "\n  --refresh-prices     Refresh models.dev pricing" : "";
+      console.log(`devrage ${command} — ${COMMAND_DESCRIPTIONS[command]}
 
 Options:
-  --agent, -a <name>   Show only a specific agent (claude, codex, cursor, opencode, amp, pi, t3code)
-  --refresh-prices     Refresh models.dev pricing before estimating cost
-  --since, -s <date>   Only include usage after this date (ISO 8601)
-  --day, --days [n]    Only include the last n days (default: 1)
-  --week               Only include the last 7 days
-  --month              Only include the last 30 days
-  --help, -h           Show this help`);
+  --agent, -a <name>   Limit to one agent (${agents.map((agent) => agent.name).join(", ")})${refresh}
+  --since, -s <date>   Include records from this date (ISO 8601)
+  --day, --days [n]    Include the last n days (default: 1)
+  --week               Include the last 7 days
+  --month              Include the last 30 days
+  --help, -h           Show this help
+
+Use --agent t3code to read T3 separately. Its data overlaps with other agents.`);
       process.exit(0);
+    } else {
+      throw new Error(`unexpected argument "${arg}". Run devrage ${command} --help for usage.`);
     }
   }
 
@@ -329,7 +297,11 @@ function readOptionalDaysArg(args: string[], index: number): { days: number; con
 
 function parseDaysArg(value: string | undefined): number {
   const days = Number(value);
-  if (!Number.isInteger(days) || days < 1) {
+  if (
+    !Number.isInteger(days) ||
+    days < 1 ||
+    !Number.isFinite(new Date(Date.now() - days * DAY_MS).getTime())
+  ) {
     console.error(`invalid days: ${value ?? ""}`);
     process.exit(1);
   }
@@ -1020,8 +992,11 @@ export async function slop(args: string[]): Promise<void> {
 }
 
 export async function cost(args: string[]): Promise<void> {
-  const options = parseCostArgs(args);
+  const options = parseArgs(args, "cost");
   const adapters = reportAdapters(options);
+  if (options.agent && !adapters[0]?.usage) {
+    throw new Error(`cost data is unavailable for ${options.agent}`);
+  }
   const costByAgent: Record<string, CostSummary> = {};
   const spinner = createSpinner(COST_SPINNER_MESSAGES);
   let totals: CostTotals | null = null;

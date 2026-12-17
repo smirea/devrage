@@ -18,11 +18,11 @@ function usage(): void {
   console.log(`devrage — measure rage, cost, and AI slop in coding-agent sessions
 
 Usage:
-  devrage <command> [options]
+  devrage [command] [options]
 
 Commands:
   cost          Show API-equivalent coding agent cost
-  scan          Scan sessions for profanity
+  scan          Scan sessions for profanity (default)
   slop          Scan agent responses for common AI-isms
 
 Options:
@@ -33,7 +33,7 @@ Examples:
   devrage cost
   devrage scan
   devrage slop
-  devrage scan --agent claude
+  devrage scan --agent t3code --week
   devrage slop --agent codex
   devrage scan --since 2025-01-01`);
 }
@@ -57,7 +57,6 @@ async function main(): Promise<void> {
   if (parsed) {
     await parsed.handler(parsed.args);
   } else {
-    // Pass all args through to scan (covers both no-arg and unknown-arg cases)
     await scan(args);
   }
 }
@@ -70,7 +69,7 @@ function parseCommand(args: string[]): ParsedCommand | null {
     }
 
     const handler = COMMANDS[arg];
-    if (handler) {
+    if (Object.hasOwn(COMMANDS, arg) && handler) {
       return {
         handler,
         args: [...args.slice(0, index), ...args.slice(index + 1)],
@@ -86,6 +85,6 @@ function parseCommand(args: string[]): ParsedCommand | null {
 }
 
 main().catch((err: unknown) => {
-  console.error(err);
+  console.error(err instanceof Error ? `devrage: ${err.message}` : err);
   process.exit(1);
 });

@@ -118,7 +118,7 @@ const ADAPTERS: Record<string, () => Adapter> = {
 
 export function createAdapter(name: string): Adapter {
   const factory = ADAPTERS[name];
-  if (!factory) {
+  if (!Object.hasOwn(ADAPTERS, name) || !factory) {
     throw new Error(`unknown adapter: ${name} (available: ${Object.keys(ADAPTERS).join(", ")})`);
   }
   return factory();
