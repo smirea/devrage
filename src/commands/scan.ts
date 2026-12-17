@@ -144,6 +144,7 @@ interface CostTotals {
 }
 
 interface CostReportModel {
+  unpricedRequests: number;
   model: string;
   provider?: string;
   estimatedCost: number;
@@ -1075,10 +1076,16 @@ function compactMeta(totals: CostTotals): string {
   return `${c.dim}${parts.join(" · ")}${c.reset}`;
 }
 
+function displayedCost(summary: CostSummary | CostModelSummary): string {
+  return summary.requests === summary.unpricedRequests
+    ? "unpriced"
+    : formatCurrency(summary.estimatedCost);
+}
+
 function printCompactTotal(totals: CostTotals): void {
   console.log(`  ${c.bold}total${c.reset}`);
   console.log(
-    `    ${c.bold}${c.green}${formatCurrency(totals.totalCost)}${c.reset}  ${compactMeta(totals)}`,
+    `    ${c.bold}${c.green}${totals.pricedRequests ? formatCurrency(totals.totalCost) : "unpriced"}${c.reset}  ${compactMeta(totals)}`,
   );
 }
 
@@ -1095,7 +1102,7 @@ function printCompactModels(models: CostModelSummary[], totalCost: number): void
     const share = totalCost > 0 ? model.estimatedCost / totalCost : 0;
     const color = modelColor(model);
     console.log(
-      `    ${colorText(clip(model.model, 27).padEnd(27), color)} ${formatCurrency(model.estimatedCost).padStart(9)} ${c.dim}${formatPercent(share).padStart(6)}${c.reset}  ${renderBar(model.estimatedCost, maxCost, 16, color)}`,
+      `    ${colorText(clip(model.model, 27).padEnd(27), color)} ${displayedCost(model).padStart(9)} ${c.dim}${formatPercent(share).padStart(6)}${c.reset}  ${renderBar(model.estimatedCost, maxCost, 16, color)}`,
     );
   }
 }
@@ -1108,7 +1115,7 @@ function printCompactAgents(entries: [string, CostSummary][]): void {
   )) {
     const color = agentColor(name);
     console.log(
-      `    ${colorText(name.padEnd(10), color)} ${colorText(formatCurrency(stats.estimatedCost).padStart(9), color)} ${c.dim}${formatRequests(stats.requests).padStart(12)}${c.reset}`,
+      `    ${colorText(name.padEnd(10), color)} ${colorText(displayedCost(stats).padStart(9), color)} ${c.dim}${formatRequests(stats.requests).padStart(12)}${c.reset}`,
     );
   }
 }
@@ -1174,6 +1181,7 @@ function costReportModel(model: CostModelSummary): CostReportModel {
     provider: model.provider,
     estimatedCost: model.estimatedCost,
     requests: model.requests - model.unpricedRequests,
+    unpricedRequests: model.unpricedRequests,
     inputTokens: model.inputTokens,
     outputTokens: model.outputTokens,
     reasoningTokens: model.reasoningTokens,
@@ -1269,10 +1277,11 @@ function renderCostHtmlReport(data: CostReportData): string {
     </header>
     <section class="summary">
       <div class="card primary"><div class="label">total</div><div class="value" id="totalCost"></div></div>
-      <div class="card"><div class="label">requests</div><div class="value" id="requestCount"></div></div>
+      <div class="card"><div class="label">priced requests</div><div class="value" id="requestCount"></div></div>
       <div class="card"><div class="label">models</div><div class="value" id="modelCount"></div></div>
       <div class="card"><div class="label">agents</div><div class="value" id="agentCount"></div></div>
     </section>
+    <div class="scope" id="unpriced"></div>
     <section class="controls">
       <label>Agent<select id="agentFilter"></select></label>
       <label>Model<select id="modelFilter"></select></label>
@@ -1319,8 +1328,8 @@ function renderCostHtmlReport(data: CostReportData): string {
     }
     function addModel(map, incoming) {
       const key = incoming.model;
-      const row = map.get(key) || {model: incoming.model, provider: incoming.provider, estimatedCost: 0, requests: 0, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0};
-      row.estimatedCost += incoming.estimatedCost; row.requests += incoming.requests;
+      const row = map.get(key) || {model: incoming.model, provider: incoming.provider, estimatedCost: 0, requests: 0, unpricedRequests: 0, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0};
+      row.estimatedCost += incoming.estimatedCost; row.requests += incoming.requests; row.unpricedRequests += incoming.unpricedRequests;
       row.inputTokens += incoming.inputTokens; row.outputTokens += incoming.outputTokens; row.reasoningTokens += incoming.reasoningTokens;
       row.cacheReadTokens += incoming.cacheReadTokens; row.cacheWriteTokens += incoming.cacheWriteTokens;
       map.set(key, row);
@@ -1332,46 +1341,64 @@ function renderCostHtmlReport(data: CostReportData): string {
     function dayAllowed(day) {
       const range = $('rangeFilter').value;
       if (range === 'all') return true;
-      const cutoff = new Date(DATA.generatedAt).getTime() - Number(range) * 24 * 60 * 60 * 1000;
-      return new Date(day + 'T23:59:59.999Z').getTime() >= cutoff;
+      const today = DATA.generatedAt.slice(0, 10);
+      const start = new Date(today);
+      start.setUTCDate(start.getUTCDate() - Number(range) + 1);
+      return day >= start.toISOString().slice(0, 10) && day <= today;
     }
     function selectedModelRows(models) {
       const selected = $('modelFilter').value;
       return models.filter((model) => selected === 'all' || model.model === selected);
     }
     function compute() {
-      const agents = filteredAgents();
+      const agents = [];
       const modelMap = new Map();
       const dayMap = new Map();
-      let totalCost = 0, requests = 0;
-      for (const agent of agents) {
-        const models = selectedModelRows(agent.models);
-        for (const model of models) { addModel(modelMap, model); totalCost += model.estimatedCost; requests += model.requests; }
+      const allDates = $('rangeFilter').value === 'all';
+      let totalCost = 0, requests = 0, unpricedRequests = 0;
+      for (const agent of filteredAgents()) {
+        const summary = {name: agent.name, estimatedCost: 0, requests: 0, unpricedRequests: 0};
+        // All-time totals include usage without a timestamp, which has no daily bucket.
+        const models = allDates ? selectedModelRows(agent.models) : [];
         for (const day of agent.days) {
           if (!dayAllowed(day.day)) continue;
           const dayModels = selectedModelRows(day.models);
+          if (!allDates) models.push(...dayModels);
           const cost = dayModels.reduce((sum, model) => sum + model.estimatedCost, 0);
           const reqs = dayModels.reduce((sum, model) => sum + model.requests, 0);
           if (cost <= 0 && reqs <= 0) continue;
           const row = dayMap.get(day.day) || {day: day.day, estimatedCost: 0, requests: 0};
           row.estimatedCost += cost; row.requests += reqs; dayMap.set(day.day, row);
         }
+        if (!models.length) continue;
+        for (const model of models) {
+          addModel(modelMap, model);
+          summary.estimatedCost += model.estimatedCost;
+          summary.requests += model.requests;
+          summary.unpricedRequests += model.unpricedRequests;
+        }
+        agents.push(summary);
+        totalCost += summary.estimatedCost;
+        requests += summary.requests;
+        unpricedRequests += summary.unpricedRequests;
       }
-      return {agents, models: Array.from(modelMap.values()).sort((a,b) => b.estimatedCost - a.estimatedCost), days: Array.from(dayMap.values()).sort((a,b) => a.day.localeCompare(b.day)), totalCost, requests};
+      agents.sort((a,b) => b.estimatedCost - a.estimatedCost);
+      return {agents, models: Array.from(modelMap.values()).sort((a,b) => b.estimatedCost - a.estimatedCost), days: Array.from(dayMap.values()).sort((a,b) => a.day.localeCompare(b.day)), totalCost, requests, unpricedRequests};
     }
     function render() {
       const view = compute();
-      $('totalCost').textContent = money(view.totalCost);
+      const costLabel = (cost, row) => row.requests || !row.unpricedRequests ? money(cost) : 'Unpriced';
+      $('totalCost').textContent = costLabel(view.totalCost, view);
+      $('unpriced').textContent = view.unpricedRequests ? number(view.unpricedRequests) + ' unpriced ' + (view.unpricedRequests === 1 ? 'request' : 'requests') + ' excluded from cost and request totals.' : '';
       $('requestCount').textContent = number(view.requests);
       $('modelCount').textContent = number(view.models.length);
       $('agentCount').textContent = number(view.agents.length);
-      const agentRows = view.agents.map((agent) => '<tr><td class="name">' + esc(agent.name) + '</td><td>' + money(agent.estimatedCost) + '</td><td>' + number(agent.requests) + '</td></tr>').join('');
+      const agentRows = view.agents.map((agent) => '<tr><td class="name">' + esc(agent.name) + '</td><td>' + costLabel(agent.estimatedCost, agent) + '</td><td>' + number(agent.requests) + '</td></tr>').join('');
       $('agentRows').innerHTML = agentRows || '<tr><td colspan="3" class="muted">No data</td></tr>';
-      const maxModel = Math.max(1, ...view.models.map((model) => model.estimatedCost));
       $('modelRows').innerHTML = view.models.map((model) => {
         const klass = modelClass(model.model, model.provider);
         const cache = model.cacheReadTokens + model.cacheWriteTokens;
-        return '<tr><td class="name ' + klass + '">' + esc(model.model) + '</td><td>' + money(model.estimatedCost) + '</td><td>' + pct(view.totalCost > 0 ? model.estimatedCost / view.totalCost : 0) + '</td><td>' + number(model.requests) + '</td><td>' + number(model.inputTokens) + '</td><td>' + number(model.outputTokens + model.reasoningTokens) + '</td><td>' + number(cache) + '</td></tr>';
+        return '<tr><td class="name ' + klass + '">' + esc(model.model) + '</td><td>' + costLabel(model.estimatedCost, model) + '</td><td>' + pct(view.totalCost > 0 ? model.estimatedCost / view.totalCost : 0) + '</td><td>' + number(model.requests) + '</td><td>' + number(model.inputTokens) + '</td><td>' + number(model.outputTokens + model.reasoningTokens) + '</td><td>' + number(cache) + '</td></tr>';
       }).join('') || '<tr><td colspan="7" class="muted">No data</td></tr>';
       const maxDay = Math.max(1, ...view.days.map((day) => day.estimatedCost));
       $('dailyChart').innerHTML = view.days.length ? view.days.map((day) => {
