@@ -373,7 +373,7 @@ function priceUsageRecord(record: UsageRecord, catalog: PricingCatalog): PricedU
     };
   }
 
-  const rates = selectContextRates(resolved.rates, record);
+  const rates = record.aggregated ? resolved.rates : selectContextRates(resolved.rates, record);
   const inputRate = rates.input ?? 0;
   const outputRate = rates.output ?? 0;
   const cacheReadRate = rates.cache_read ?? inputRate;
@@ -451,6 +451,9 @@ function modelCandidates(
   const inferred = provider ?? inferProvider(model);
   addCandidate(candidates, inferred, model);
   addCandidate(candidates, inferred, MODEL_ALIASES[model]);
+  if (inferred === "google" && model.startsWith("gemini-")) {
+    addCandidate(candidates, inferred, model.replace(/-(?:low|medium|high|xhigh)$/, ""));
+  }
 
   for (const fallbackProvider of Object.keys(FALLBACK_COSTS)) {
     addCandidate(candidates, fallbackProvider, model);

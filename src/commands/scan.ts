@@ -347,10 +347,17 @@ function parseDateArg(value: string): Date {
   return date;
 }
 
+function reportAdapters(options: ScanOptions) {
+  // T3 mirrors the underlying harness transcripts and usage.
+  return options.agent
+    ? [createAdapter(options.agent)]
+    : allAdapters().filter((adapter) => adapter.name !== "t3code");
+}
+
 export async function scan(args: string[]): Promise<void> {
   const options = parseArgs(args);
 
-  const adapters = options.agent ? [createAdapter(options.agent)] : allAdapters();
+  const adapters = reportAdapters(options);
 
   const spinner = createSpinner();
   spinner.start();
@@ -916,11 +923,7 @@ function pluralize(unit: string, count: number): string {
 
 export async function slop(args: string[]): Promise<void> {
   const options = parseArgs(args, "slop");
-  // T3 Code projects the underlying harness transcripts, so including it in the
-  // default scan double-counts those responses. Explicit --agent t3code still works.
-  const adapters = options.agent
-    ? [createAdapter(options.agent)]
-    : allAdapters().filter((adapter) => adapter.name !== "t3code");
+  const adapters = reportAdapters(options);
   const spinner = createSpinner(SLOP_SPINNER_MESSAGES);
   const tellTally: Record<string, number> = {};
   const perAgent: Record<string, { messages: number; hits: number; tainted: number }> = {};
@@ -1018,7 +1021,7 @@ export async function slop(args: string[]): Promise<void> {
 
 export async function cost(args: string[]): Promise<void> {
   const options = parseCostArgs(args);
-  const adapters = options.agent ? [createAdapter(options.agent)] : allAdapters();
+  const adapters = reportAdapters(options);
   const costByAgent: Record<string, CostSummary> = {};
   const spinner = createSpinner(COST_SPINNER_MESSAGES);
   let totals: CostTotals | null = null;
@@ -1066,6 +1069,11 @@ function printCostCommand(totals: CostTotals, options: ScanOptions, reportUrl: s
 
   printCompactHeader(options);
   printCompactTotal(totals);
+  if (options.agent === "t3code") {
+    console.log(
+      `    ${c.dim}T3 v2 counts each complete turn as one request at base rates.${c.reset}`,
+    );
+  }
   printCompactAgents(totals.entries);
   printCompactModels(modelTotals, totals.totalCost);
   console.log("");
@@ -1280,6 +1288,7 @@ function renderCostHtmlReport(data: CostReportData): string {
       <div>
         <h1>devrage cost report</h1>
         <div class="scope" id="scope"></div>
+        ${data.agents.some((agent) => agent.name === "t3code") ? '<div class="scope">T3 v2 counts each complete turn as one request at base rates.</div>' : ""}
       </div>
       <div class="generated" id="generated"></div>
     </header>

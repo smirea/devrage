@@ -74,6 +74,8 @@ export interface CostSummary {
 }
 
 export interface UsageRecord {
+  /** A whole turn can span multiple requests, so context pricing thresholds cannot be inferred. */
+  aggregated?: boolean;
   agent: string;
   provider?: string;
   model?: string;

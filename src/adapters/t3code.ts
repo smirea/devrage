@@ -4,18 +4,9 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index.js";
 import { openReadonlySqliteDatabase, type SqliteDatabase } from "./sqlite.js";
 
-/**
- * T3 Code stores server state in SQLite under:
- *   ~/.t3/userdata/state.sqlite
- *   ~/.t3/dev/state.sqlite
- *
- * User and assistant text is projected into projection_thread_messages. Token usage arrives
- * in provider runtime as thread.token-usage.updated, then is persisted as a
- * thread.activity-appended event with activity.kind === "context-window.updated".
- */
-
 interface T3DatabaseLocation {
   path: string;
+  version: 1 | 2;
   scope: string;
 }
 
@@ -63,8 +54,8 @@ export function t3codeAdapter(): Adapter {
   return {
     name: "t3code",
     async *messages(options?: AdapterOptions): AsyncGenerator<Message> {
-      for (const location of discoverT3Databases()) {
-        const db = await openT3Db(location.path);
+      for (const location of discoverT3Databases("messages")) {
+        const db = await openReadonlySqliteDatabase(location.path);
         if (!db) {
           continue;
         }
@@ -79,14 +70,18 @@ export function t3codeAdapter(): Adapter {
     async *usage(options?: AdapterOptions): AsyncGenerator<UsageRecord> {
       const seen = new Set<string>();
 
-      for (const location of discoverT3Databases()) {
-        const db = await openT3Db(location.path);
+      for (const location of discoverT3Databases("usage")) {
+        const db = await openReadonlySqliteDatabase(location.path);
         if (!db) {
           continue;
         }
 
         try {
-          yield* queryUsageRecords(db, location, seen, options);
+          if (location.version === 2) {
+            yield* queryTurnUsage(db, options);
+          } else {
+            yield* queryUsageRecords(db, location, seen, options);
+          }
         } finally {
           db.close();
         }
@@ -95,43 +90,41 @@ export function t3codeAdapter(): Adapter {
   };
 }
 
-function discoverT3Databases(): T3DatabaseLocation[] {
+function discoverT3Databases(kind: "messages" | "usage"): T3DatabaseLocation[] {
   const locations: T3DatabaseLocation[] = [];
-  const seen = new Set<string>();
+  const directories = new Map<string, string>();
   const stateDir = stringValue(process.env["T3CODE_STATE_DIR"]);
-
   if (stateDir) {
-    addLocation(locations, seen, join(resolveHomePath(stateDir), "state.sqlite"), "state");
+    directories.set(resolveHomePath(stateDir), "state");
   }
 
-  for (const baseDir of uniqueStrings([
-    stringValue(process.env["T3CODE_HOME"]),
-    join(homedir(), ".t3"),
-  ])) {
-    addLocation(
-      locations,
-      seen,
-      join(resolveHomePath(baseDir), "userdata", "state.sqlite"),
-      "userdata",
-    );
-    addLocation(locations, seen, join(resolveHomePath(baseDir), "dev", "state.sqlite"), "dev");
+  for (const baseDir of [stringValue(process.env["T3CODE_HOME"]), join(homedir(), ".t3")]) {
+    if (!baseDir) {
+      continue;
+    }
+    for (const scope of ["userdata", "dev"]) {
+      const dir = join(resolveHomePath(baseDir), scope);
+      if (!directories.has(dir)) {
+        directories.set(dir, scope);
+      }
+    }
   }
 
+  for (const [dir, scope] of directories) {
+    const current = join(dir, "statev2.sqlite");
+    const legacy = join(dir, "state.sqlite");
+    if (existsSync(current)) {
+      locations.push({ path: current, scope, version: 2 });
+      // T3 migrates messages into v2 but leaves historical usage events in v1.
+      if (kind === "messages") {
+        continue;
+      }
+    }
+    if (existsSync(legacy)) {
+      locations.push({ path: legacy, scope, version: 1 });
+    }
+  }
   return locations;
-}
-
-function addLocation(
-  locations: T3DatabaseLocation[],
-  seen: Set<string>,
-  dbPath: string,
-  scope: string,
-): void {
-  if (seen.has(dbPath) || !existsSync(dbPath)) {
-    return;
-  }
-
-  seen.add(dbPath);
-  locations.push({ path: dbPath, scope });
 }
 
 function resolveHomePath(value: string): string {
@@ -144,27 +137,29 @@ function resolveHomePath(value: string): string {
   return isAbsolute(value) ? value : resolve(value);
 }
 
-async function openT3Db(dbPath: string): Promise<SqliteDatabase | null> {
-  return openReadonlySqliteDatabase(dbPath);
-}
-
 function* queryMessages(
   db: SqliteDatabase,
   location: T3DatabaseLocation,
   options?: AdapterOptions,
 ): Generator<Message> {
-  if (!hasColumns(db, "projection_thread_messages", ["thread_id", "role", "text", "created_at"])) {
+  const v2 = location.version === 2;
+  const table = v2 ? "orchestration_v2_projection_messages" : "projection_thread_messages";
+  const columns = tableColumns(db, table);
+  if (
+    !["thread_id", "role", "created_at", v2 ? "payload_json" : "text"].every((key) =>
+      columns.has(key),
+    )
+  ) {
     return;
   }
 
-  const orderColumn = hasColumns(db, "projection_thread_messages", ["message_id"])
-    ? "message_id"
-    : "created_at";
-  let query = `
-    SELECT thread_id, created_at, text
-    FROM projection_thread_messages
-    WHERE role = ?
-  `;
+  const orderColumn = columns.has("message_id") ? "message_id" : "created_at";
+  let query = v2
+    ? `SELECT thread_id, created_at, json_extract(payload_json, '$.text') AS text
+       FROM orchestration_v2_projection_messages
+       WHERE role = ? AND json_valid(payload_json)
+         AND (role != 'user' OR coalesce(json_extract(payload_json, '$.createdBy'), 'user') = 'user')`
+    : "SELECT thread_id, created_at, text FROM projection_thread_messages WHERE role = ?";
   const params: unknown[] = [options?.role ?? "user"];
   if (options?.since) {
     query += ` AND created_at >= ?`;
@@ -191,6 +186,74 @@ function* queryMessages(
       session: stringValue(row.thread_id),
       project: location.scope,
     };
+  }
+}
+
+interface T3TurnRow {
+  thread_id: string;
+  timestamp: string;
+  provider: string | null;
+  model: string | null;
+  usage: string;
+}
+
+function* queryTurnUsage(db: SqliteDatabase, options?: AdapterOptions): Generator<UsageRecord> {
+  if (
+    !hasColumns(db, "orchestration_v2_projection_provider_turns", [
+      "thread_id",
+      "run_attempt_id",
+      "started_at",
+      "completed_at",
+      "payload_json",
+    ]) ||
+    !hasColumns(db, "orchestration_v2_projection_run_attempts", ["attempt_id", "run_id"]) ||
+    !hasColumns(db, "orchestration_v2_projection_runs", ["run_id", "provider", "payload_json"])
+  ) {
+    return;
+  }
+
+  // tokenUsage is only the last context window. turnTokenUsage covers the entire turn.
+  const query = `
+    SELECT t.thread_id, coalesce(t.completed_at, t.started_at) AS timestamp,
+           coalesce(json_extract(t.payload_json, '$.nativeTurnRef.driver'), r.provider) AS provider,
+           json_extract(r.payload_json, '$.modelSelection.model') AS model,
+           json_extract(t.payload_json, '$.turnTokenUsage') AS usage
+    FROM orchestration_v2_projection_provider_turns t
+    LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id
+    LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id
+    WHERE json_valid(t.payload_json)
+      AND json_extract(t.payload_json, '$.turnTokenUsage.usageStatus') = 'complete'
+      ${options?.since ? "AND coalesce(t.completed_at, t.started_at) >= ?" : ""}
+    ORDER BY timestamp`;
+  const params = options?.since ? [options.since.toISOString()] : [];
+  const rows = db.prepare(query).all(...params) as T3TurnRow[];
+  for (const row of rows) {
+    const usage = asRecord(parseJson(row.usage));
+    if (!usage || usage["localCommand"]) {
+      continue;
+    }
+    const models = usage["models"];
+    const model =
+      (Array.isArray(models) && models.length === 1 ? stringValue(models[0]) : undefined) ??
+      stringValue(row.model);
+    const tokens = splitTokenUsage({
+      inputTokens: tokenValue(usage["inputTokens"]) ?? 0,
+      cachedInputTokens: tokenValue(usage["cachedInputTokens"]) ?? 0,
+      cacheWriteTokens: tokenValue(usage["cacheCreationTokens"]) ?? 0,
+      outputTokens: tokenValue(usage["outputTokens"]) ?? 0,
+      reasoningOutputTokens: tokenValue(usage["reasoningTokens"]) ?? 0,
+    });
+    if (hasBillableUsage(tokens)) {
+      yield {
+        agent: "t3code",
+        session: row.thread_id,
+        timestamp: stringValue(row.timestamp),
+        provider: normalizeT3Provider(stringValue(row.provider), model),
+        model,
+        aggregated: true,
+        ...tokens,
+      };
+    }
   }
 }
 
@@ -292,6 +355,8 @@ function normalizeT3Provider(
     case "claudeagent":
     case "claudecode":
       return "anthropic";
+    case "antigravity":
+      return model?.startsWith("gemini-") ? "google" : undefined;
     case "cursor":
     case "opencode":
       return undefined;
@@ -456,16 +521,18 @@ function parseUsageSnapshot(value: unknown): ParsedUsage | null {
 function splitTokenUsage(input: {
   inputTokens: number;
   cachedInputTokens: number;
+  cacheWriteTokens?: number;
   outputTokens: number;
   reasoningOutputTokens: number;
 }): ParsedUsage {
+  const cacheWriteTokens = input.cacheWriteTokens ?? 0;
   const reasoningTokens = Math.min(input.reasoningOutputTokens, input.outputTokens);
   return {
-    inputTokens: Math.max(input.inputTokens - input.cachedInputTokens, 0),
+    inputTokens: Math.max(input.inputTokens - input.cachedInputTokens - cacheWriteTokens, 0),
     outputTokens: Math.max(input.outputTokens - reasoningTokens, 0),
     reasoningTokens,
     cacheReadTokens: input.cachedInputTokens,
-    cacheWriteTokens: 0,
+    cacheWriteTokens,
   };
 }
 
@@ -549,21 +616,6 @@ function tokenValue(value: unknown): number | undefined {
   }
 
   return Math.max(Math.round(value), 0);
-}
-
-function uniqueStrings(values: (string | undefined)[]): string[] {
-  const seen = new Set<string>();
-  const unique: string[] = [];
-
-  for (const value of values) {
-    if (!value || seen.has(value)) {
-      continue;
-    }
-    seen.add(value);
-    unique.push(value);
-  }
-
-  return unique;
 }
 
 function stringValue(value: unknown): string | undefined {
