@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index";
+import { openReadonlySqliteDatabase, type SqliteDatabase } from "./sqlite";
 
 /**
  * OpenCode stores sessions in a SQLite database at:
@@ -14,8 +15,8 @@ import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index";
  * message.data: { "role": "user"|"assistant", "time": {...}, "agent": "...", ... }
  * part.data:    { "type": "text", "text": "the user's message" }
  *
- * User messages have role="user" in message.data. The actual text content is in
- * the associated part rows where part.data.type === "text".
+ * Messages carry role="user" or role="assistant" in message.data. Their text is
+ * in associated part rows where part.data.type === "text".
  */
 
 function getOpencodeDatabasePath(): string | null {
@@ -50,7 +51,7 @@ export function opencodeAdapter(): Adapter {
       }
 
       try {
-        yield* queryUserMessages(db, options);
+        yield* queryMessages(db, options);
       } finally {
         db.close();
       }
@@ -76,26 +77,16 @@ async function openOpencodeDb(): Promise<SqliteDatabase | null> {
     return null;
   }
 
-  try {
-    const BetterSqlite3 = await import("better-sqlite3");
-    const Ctor = (BetterSqlite3.default ?? BetterSqlite3) as unknown as SqliteDatabaseConstructor;
-    return new Ctor(dbPath, { readonly: true });
-  } catch {
-    try {
-      const bunSqlite = "bun:sqlite";
-      const mod = (await import(bunSqlite)) as {
-        Database: SqliteDatabaseConstructor;
-      };
-      return new mod.Database(dbPath, { readonly: true });
-    } catch {
-      console.warn("devrage: SQLite driver not available, skipping OpenCode sessions");
-      return null;
-    }
+  const db = await openReadonlySqliteDatabase(dbPath);
+  if (!db) {
+    console.warn("devrage: SQLite support not available, skipping OpenCode sessions");
   }
+
+  return db;
 }
 
-function* queryUserMessages(db: SqliteDatabase, options?: AdapterOptions): Generator<Message> {
-  // Query: join message + part, filter to user role and text parts
+function* queryMessages(db: SqliteDatabase, options?: AdapterOptions): Generator<Message> {
+  // Query: join message + part, filter to the selected role and text parts.
   let query = `
     SELECT
       m.session_id,
@@ -103,11 +94,11 @@ function* queryUserMessages(db: SqliteDatabase, options?: AdapterOptions): Gener
       json_extract(p.data, '$.text') as text
     FROM message m
     JOIN part p ON p.message_id = m.id
-    WHERE json_extract(m.data, '$.role') = 'user'
+    WHERE json_extract(m.data, '$.role') = ?
       AND json_extract(p.data, '$.type') = 'text'
   `;
 
-  const params: unknown[] = [];
+  const params: unknown[] = [options?.role ?? "user"];
   if (options?.since) {
     query += ` AND m.time_created >= ?`;
     params.push(options.since.getTime());
@@ -212,16 +203,3 @@ function numberValue(value: unknown): number {
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
 }
-
-type SqliteDatabase = {
-  prepare(sql: string): {
-    get(...params: unknown[]): unknown;
-    all(...params: unknown[]): unknown[];
-  };
-  close(): void;
-};
-
-type SqliteDatabaseConstructor = new (
-  path: string,
-  options: { readonly: boolean },
-) => SqliteDatabase;

@@ -12,6 +12,7 @@ const execFileAsync = promisify(execFile);
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const cliPath = join(repoRoot, "dist", "cli.js");
 const ANSI_PATTERN = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+const HAS_NODE_SQLITE = await hasNodeSqlite();
 
 test("OpenCode cost uses cached models.dev pricing", async () => {
   const root = await mkdtemp(join(tmpdir(), "devrage-opencode-"));
@@ -34,6 +35,57 @@ test("OpenCode cost uses cached models.dev pricing", async () => {
   assert.match(output, /devrage cost/);
   assert.match(output, /gpt-5\.5\s+\$35\.00/);
   assert.doesNotMatch(output, /billed/i);
+});
+
+test(
+  "OpenCode cost works with Node native SQLite",
+  { skip: !HAS_NODE_SQLITE },
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "devrage-opencode-node-sqlite-"));
+    const dataHome = join(root, "data");
+    const cacheHome = join(root, "cache");
+    const dbPath = join(dataHome, "opencode", "opencode.db");
+
+    await mkdir(dirname(dbPath), { recursive: true });
+    await writePricingCache(cacheHome);
+    createOpenCodeFixture(dbPath);
+
+    const result = await runCliResult(["cost", "--agent", "opencode", "--since", "2026-06-01"], {
+      DEVRAGE_SQLITE_DRIVER: "node",
+      HOME: root,
+      XDG_CACHE_HOME: cacheHome,
+      XDG_DATA_HOME: dataHome,
+    });
+    const output = stripAnsi(result.stdout);
+
+    assert.match(output, /opencode\s+\$35\.00\s+1 req/);
+    assert.match(output, /gpt-5\.5\s+\$35\.00/);
+    assert.doesNotMatch(result.stderr, /ExperimentalWarning/);
+    assert.doesNotMatch(result.stderr, /SQLite support not available/);
+  },
+);
+
+test("OpenCode cost works with better-sqlite3 fallback", async () => {
+  const root = await mkdtemp(join(tmpdir(), "devrage-opencode-better-sqlite3-"));
+  const dataHome = join(root, "data");
+  const cacheHome = join(root, "cache");
+  const dbPath = join(dataHome, "opencode", "opencode.db");
+
+  await mkdir(dirname(dbPath), { recursive: true });
+  await writePricingCache(cacheHome);
+  createOpenCodeFixture(dbPath);
+
+  const output = stripAnsi(
+    await runCli(["cost", "--agent", "opencode", "--since", "2026-06-01"], {
+      DEVRAGE_SQLITE_DRIVER: "better-sqlite3",
+      HOME: root,
+      XDG_CACHE_HOME: cacheHome,
+      XDG_DATA_HOME: dataHome,
+    }),
+  );
+
+  assert.match(output, /opencode\s+\$35\.00\s+1 req/);
+  assert.match(output, /gpt-5\.5\s+\$35\.00/);
 });
 
 test("cost command renders only the cost dashboard", async () => {
@@ -335,6 +387,34 @@ test("Codex cost uses last token usage and skips non-billable updates", async ()
   assert.match(output, /gpt-5\.5\s+\$35\.05/);
 });
 
+test("Codex cost includes archived sessions", async () => {
+  const root = await mkdtemp(join(tmpdir(), "devrage-codex-archived-"));
+  const cacheHome = join(root, "cache");
+  const sessionPath = join(
+    root,
+    ".codex",
+    "archived_sessions",
+    "rollout-2026-06-02T00-00-00-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.jsonl",
+  );
+
+  await mkdir(dirname(sessionPath), { recursive: true });
+  await writePricingCache(cacheHome);
+  await writeFile(
+    sessionPath,
+    `${[codexTurnContextLine(), codexUserLine(), codexTokenLine()].join("\n")}\n`,
+  );
+
+  const output = stripAnsi(
+    await runCli(["cost", "--agent", "codex"], {
+      HOME: root,
+      XDG_CACHE_HOME: cacheHome,
+    }),
+  );
+
+  assert.match(output, /codex\s+\$35\.05\s+1 req/);
+  assert.match(output, /gpt-5\.5\s+\$35\.05/);
+});
+
 test("Codex cost dedupes duplicate rollout files with the same session id", async () => {
   const root = await mkdtemp(join(tmpdir(), "devrage-codex-rollbacks-"));
   const cacheHome = join(root, "cache");
@@ -344,7 +424,9 @@ test("Codex cost dedupes duplicate rollout files with the same session id", asyn
     "rollout-2026-06-02T00-00-00-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.jsonl",
   );
   const secondPath = join(
-    sessionDir,
+    root,
+    ".codex",
+    "archived_sessions",
     "rollout-2026-06-02T00-00-03-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.jsonl",
   );
   const sessionId = "11111111-1111-1111-1111-111111111111";
@@ -358,6 +440,7 @@ test("Codex cost dedupes duplicate rollout files with the same session id", asyn
   await mkdir(sessionDir, { recursive: true });
   await writePricingCache(cacheHome);
   await writeFile(firstPath, `${lines.join("\n")}\n`);
+  await mkdir(dirname(secondPath), { recursive: true });
   await writeFile(secondPath, `${lines.join("\n")}\n`);
 
   const output = stripAnsi(
@@ -371,6 +454,68 @@ test("Codex cost dedupes duplicate rollout files with the same session id", asyn
   assert.match(output, /gpt-5\.5\s+\$35\.05/);
   assert.doesNotMatch(output, /\$70\.10/);
   assert.doesNotMatch(output, /2 req/);
+});
+
+test("Codex cost skips parent usage replayed into subagent rollouts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "devrage-codex-subagent-replay-"));
+  const cacheHome = join(root, "cache");
+  const sessionPath = join(
+    root,
+    ".codex",
+    "sessions",
+    "2026",
+    "07",
+    "21",
+    "rollout-2026-07-21T03-38-56-019f82c1-550e-72f1-b4db-2971ca228cdd.jsonl",
+  );
+  const childSessionId = "019f82c1-550e-72f1-b4db-2971ca228cdd";
+  const parentSessionId = "019f61aa-3eb2-7b11-a7bb-a53ca33339ba";
+  const replayedUsage = codexUsage({ input_tokens: 1_200_000, total_tokens: 2_200_000 });
+  const lines = [
+    codexSessionMetaLine(childSessionId, {
+      timestamp: "2026-07-21T03:38:56.193Z",
+      threadSource: "subagent",
+      parentSessionId,
+    }),
+    codexSessionMetaLine(parentSessionId, {
+      timestamp: "2026-07-21T03:38:56.193Z",
+      threadSource: "user",
+    }),
+    codexTurnContextLine({ timestamp: "2026-07-21T03:38:56.194Z" }),
+    codexTokenLine({ timestamp: "2026-07-21T03:38:56.195Z" }),
+    codexTaskStartedLine(
+      "019f61aa-f912-7400-aba6-28d67b8b739d",
+      "2026-07-21T03:38:56.196Z",
+      1_784_050_022,
+    ),
+    codexTokenLine({
+      timestamp: "2026-07-21T03:38:56.197Z",
+      total: replayedUsage,
+      last: replayedUsage,
+    }),
+    codexTaskStartedLine(
+      "019f82c1-5561-7843-aec5-c6d84dcebc38",
+      "2026-07-21T03:38:56.228Z",
+      1_784_605_136,
+    ),
+    codexTurnContextLine({ timestamp: "2026-07-21T03:38:56.900Z" }),
+    codexTokenLine({ timestamp: "2026-07-21T03:39:05.657Z" }),
+  ];
+
+  await mkdir(dirname(sessionPath), { recursive: true });
+  await writePricingCache(cacheHome);
+  await writeFile(sessionPath, `${lines.join("\n")}\n`);
+
+  const output = stripAnsi(
+    await runCli(["cost", "--agent", "codex"], {
+      HOME: root,
+      XDG_CACHE_HOME: cacheHome,
+    }),
+  );
+
+  assert.match(output, /codex\s+\$35\.05\s+1 req/);
+  assert.match(output, /gpt-5\.5\s+\$35\.05/);
+  assert.doesNotMatch(output, /3 req/);
 });
 
 test("Codex cost falls back to cumulative totals without last usage", async () => {
@@ -523,6 +668,53 @@ test("Cursor cost reads modern bubble token usage when present", async () => {
   assert.match(output, /gpt-5\.5\s+\$35\.00/);
 });
 
+test("Zed scans SQLite agent thread messages", async () => {
+  const root = await mkdtemp(join(tmpdir(), "devrage-zed-sqlite-"));
+  const dataHome = join(root, "data");
+  const dbDir =
+    process.platform === "darwin"
+      ? join(root, "Library", "Application Support", "Zed", "db")
+      : join(dataHome, "zed", "db");
+  const dbPath = join(dbDir, "0-test.db");
+
+  await mkdir(dbDir, { recursive: true });
+  createZedSqliteFixture(dbPath);
+
+  const output = stripAnsi(
+    await runCli(["scan", "--agent", "zed"], {
+      HOME: root,
+      XDG_DATA_HOME: dataHome,
+    }),
+  );
+
+  assert.match(output, /messages scanned\s+1/);
+  assert.match(output, /total swears\s+1/);
+  assert.match(output, /fuck\s+1/);
+});
+
+test("Zed skips SQLite DBs without double-closing native handles", async () => {
+  const root = await mkdtemp(join(tmpdir(), "devrage-zed-sqlite-skip-"));
+  const dataHome = join(root, "data");
+  const dbDir =
+    process.platform === "darwin"
+      ? join(root, "Library", "Application Support", "Zed", "db")
+      : join(dataHome, "zed", "db");
+  const dbPath = join(dbDir, "0-test.db");
+
+  await mkdir(dbDir, { recursive: true });
+  createZedSqliteFixture(dbPath, { includeRole: false });
+
+  const output = stripAnsi(
+    await runCli(["scan", "--agent", "zed"], {
+      DEVRAGE_SQLITE_DRIVER: "node",
+      HOME: root,
+      XDG_DATA_HOME: dataHome,
+    }),
+  );
+
+  assert.match(output, /messages scanned\s+0/);
+});
+
 test("T3 Code scans projected messages and dedupes usage snapshots", async () => {
   const root = await mkdtemp(join(tmpdir(), "devrage-t3code-"));
   const cacheHome = join(root, "cache");
@@ -592,12 +784,47 @@ test("T3 Code cost maps Claude Code sessions to Anthropic pricing", async () => 
 });
 
 async function runCli(args, env) {
+  const result = await runCliResult(args, env);
+  return result.stdout;
+}
+
+async function runCliResult(args, env) {
+  const childEnv = { ...process.env, ...env };
+  if (!Object.hasOwn(env, "DEVRAGE_SQLITE_DRIVER")) {
+    delete childEnv.DEVRAGE_SQLITE_DRIVER;
+  }
+
   const result = await execFileAsync(process.execPath, [cliPath, ...args], {
     cwd: repoRoot,
     encoding: "utf-8",
-    env: { ...process.env, ...env },
+    env: childEnv,
   });
-  return result.stdout;
+  return result;
+}
+
+async function hasNodeSqlite() {
+  const originalEmitWarning = process.emitWarning;
+  process.emitWarning = (warning, ...args) => {
+    const message = typeof warning === "string" ? warning : warning.message;
+    const type = typeof args[0] === "string" ? args[0] : undefined;
+    if (
+      message === "SQLite is an experimental feature and might change at any time" &&
+      type === "ExperimentalWarning"
+    ) {
+      return;
+    }
+
+    originalEmitWarning(warning, ...args);
+  };
+
+  try {
+    const sqlite = await import("node:sqlite");
+    return typeof sqlite.DatabaseSync === "function";
+  } catch {
+    return false;
+  } finally {
+    process.emitWarning = originalEmitWarning;
+  }
 }
 
 async function readReport(output) {
@@ -666,26 +893,47 @@ function claudeAssistantLine() {
   });
 }
 
-function codexTurnContextLine() {
+function codexTurnContextLine(options = {}) {
   return JSON.stringify({
-    timestamp: "2026-06-02T00:00:00.000Z",
+    timestamp: options.timestamp ?? "2026-06-02T00:00:00.000Z",
     type: "turn_context",
     payload: { model: "gpt-5.5" },
   });
 }
 
-function codexSessionMetaLine(id) {
+function codexSessionMetaLine(id, options = {}) {
+  const timestamp = options.timestamp ?? "2026-06-02T00:00:00.000Z";
   return JSON.stringify({
-    timestamp: "2026-06-02T00:00:00.000Z",
+    timestamp,
     type: "session_meta",
     payload: {
       id,
-      timestamp: "2026-06-02T00:00:00.000Z",
+      timestamp,
       cwd: "/fixture",
       originator: "codex-tui",
       cli_version: "0.120.0",
       source: "cli",
       model_provider: "openai",
+      ...(options.threadSource ? { thread_source: options.threadSource } : {}),
+      ...(options.parentSessionId
+        ? {
+            session_id: options.parentSessionId,
+            forked_from_id: options.parentSessionId,
+            parent_thread_id: options.parentSessionId,
+          }
+        : {}),
+    },
+  });
+}
+
+function codexTaskStartedLine(turnId, timestamp, startedAt) {
+  return JSON.stringify({
+    timestamp,
+    type: "event_msg",
+    payload: {
+      type: "task_started",
+      turn_id: turnId,
+      started_at: startedAt,
     },
   });
 }
@@ -995,6 +1243,22 @@ function createCursorCostFixture(dbPath) {
         tokenCount: { inputTokens: 1_000_000, outputTokens: 1_000_000 },
       }),
     );
+  } finally {
+    db.close();
+  }
+}
+
+function createZedSqliteFixture(dbPath, options = {}) {
+  const db = new Database(dbPath);
+  try {
+    if (options.includeRole === false) {
+      db.exec("CREATE TABLE messages (content TEXT)");
+      db.prepare("INSERT INTO messages VALUES (?)").run("please fix this fuck");
+      return;
+    }
+
+    db.exec("CREATE TABLE messages (role TEXT, content TEXT)");
+    db.prepare("INSERT INTO messages VALUES (?, ?)").run("user", "please fix this fuck");
   } finally {
     db.close();
   }

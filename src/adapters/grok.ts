@@ -34,11 +34,13 @@ async function* walkGrokSessions(dir: string, options?: AdapterOptions): AsyncGe
     const project = decodeProject(projectDir);
     const promptSessions = new Set<string>();
 
-    yield* parsePromptHistory(join(projectPath, "prompt_history.jsonl"), {
-      project,
-      promptSessions,
-      since: options?.since,
-    });
+    if (options?.role !== "assistant") {
+      yield* parsePromptHistory(join(projectPath, "prompt_history.jsonl"), {
+        project,
+        promptSessions,
+        since: options?.since,
+      });
+    }
 
     let sessionDirs: string[];
     try {
@@ -70,6 +72,7 @@ async function* walkGrokSessions(dir: string, options?: AdapterOptions): AsyncGe
       yield* parseChatHistory(historyPath, {
         project,
         session,
+        role: options?.role ?? "user",
         since: options?.since,
       });
     }
@@ -132,7 +135,7 @@ async function* parsePromptHistory(
 
 async function* parseChatHistory(
   filePath: string,
-  context: { project: string; session: string; since?: Date },
+  context: { project: string; session: string; role: "user" | "assistant"; since?: Date },
 ): AsyncGenerator<Message> {
   const rl = createInterface({
     input: createReadStream(filePath, { encoding: "utf-8" }),
@@ -146,7 +149,7 @@ async function* parseChatHistory(
 
     try {
       const entry = JSON.parse(line) as GrokChatEntry;
-      if (entry.type !== "user") {
+      if (entry.type !== context.role) {
         continue;
       }
       if (typeof entry.synthetic_reason === "string") {

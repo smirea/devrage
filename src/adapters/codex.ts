@@ -8,39 +8,49 @@ import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index";
 /**
  * Codex stores sessions as JSONL files at:
  *   ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
+ *   ~/.codex/archived_sessions/rollout-*.jsonl
  *
  * Each line is JSON with structure:
  *   { "timestamp": "...", "type": "response_item", "payload": { "type": "message", "role": "user", "content": [...] } }
  *
- * User messages have payload.role === "user" and content is an array of
- *   { "type": "input_text", "text": "..." }
+ * User messages use payload.role === "user" with input_text parts. Assistant
+ * messages use payload.role === "assistant" with output_text parts.
  *
- * We skip messages that are just environment context injections.
+ * We skip user messages that are just environment context injections.
  */
 
-const CODEX_SESSIONS_DIR = join(homedir(), ".codex", "sessions");
+const CODEX_HOME = join(homedir(), ".codex");
+const CODEX_SESSION_DIRS = [join(CODEX_HOME, "sessions"), join(CODEX_HOME, "archived_sessions")];
 
 export function codexAdapter(): Adapter {
   return {
     name: "codex",
     async *messages(options?: AdapterOptions): AsyncGenerator<Message> {
-      for await (const file of discoverCodexSessionFiles(CODEX_SESSIONS_DIR)) {
-        yield* parseCodexJsonl(file.filePath, { session: file.session, since: options?.since });
+      for (const dir of CODEX_SESSION_DIRS) {
+        for await (const file of discoverCodexSessionFiles(dir)) {
+          yield* parseCodexJsonl(file.filePath, {
+            session: file.session,
+            role: options?.role ?? "user",
+            since: options?.since,
+          });
+        }
       }
     },
     async *usage(options?: AdapterOptions): AsyncGenerator<UsageRecord> {
       const seenUsage = new Set<string>();
-      for await (const file of discoverCodexSessionFiles(CODEX_SESSIONS_DIR)) {
-        for await (const record of parseCodexUsageJsonl(file.filePath, {
-          session: file.session,
-          since: options?.since,
-        })) {
-          const key = codexUsageRecordKey(record);
-          if (seenUsage.has(key)) {
-            continue;
+      for (const dir of CODEX_SESSION_DIRS) {
+        for await (const file of discoverCodexSessionFiles(dir)) {
+          for await (const record of parseCodexUsageJsonl(file.filePath, {
+            session: file.session,
+            since: options?.since,
+          })) {
+            const key = codexUsageRecordKey(record);
+            if (seenUsage.has(key)) {
+              continue;
+            }
+            seenUsage.add(key);
+            yield record;
           }
-          seenUsage.add(key);
-          yield record;
         }
       }
     },
@@ -79,7 +89,7 @@ function sessionFromRolloutFileName(fileName: string): string {
 
 async function* parseCodexJsonl(
   filePath: string,
-  context: { session: string; since?: Date },
+  context: { session: string; role: "user" | "assistant"; since?: Date },
 ): AsyncGenerator<Message> {
   const rl = createInterface({
     input: createReadStream(filePath, { encoding: "utf-8" }),
@@ -94,28 +104,29 @@ async function* parseCodexJsonl(
     try {
       const entry = JSON.parse(line) as CodexEntry;
 
-      // Only care about response_item entries with user messages
+      // Visible user and assistant prose is persisted as response_item messages.
       if (entry.type !== "response_item") {
         continue;
       }
 
       const payload = entry.payload;
-      if (!payload || payload.role !== "user") {
+      if (!payload || payload.role !== context.role) {
         continue;
       }
 
-      const text = extractText(payload.content);
+      const text = extractText(payload.content, context.role);
       if (!text) {
         continue;
       }
 
-      // Skip environment context injections (they start with <environment_context>)
-      if (text.startsWith("<environment_context>")) {
-        continue;
-      }
-      // Skip permission/sandbox instructions
-      if (text.startsWith("<permissions instructions>")) {
-        continue;
+      if (context.role === "user") {
+        // Skip environment context and permission injections that are not user-authored prose.
+        if (
+          text.startsWith("<environment_context>") ||
+          text.startsWith("<permissions instructions>")
+        ) {
+          continue;
+        }
       }
 
       if (context.since && entry.timestamp) {
@@ -136,18 +147,17 @@ async function* parseCodexJsonl(
   }
 }
 
-function extractText(content: unknown): string | null {
+function extractText(content: unknown, role: "user" | "assistant"): string | null {
   if (!Array.isArray(content)) {
     return null;
   }
 
+  const textTypes =
+    role === "assistant" ? new Set(["output_text", "text"]) : new Set(["input_text"]);
   const parts = content
     .filter(
       (p): p is { type: string; text: string } =>
-        typeof p === "object" &&
-        p !== null &&
-        p.type === "input_text" &&
-        typeof p.text === "string",
+        typeof p === "object" && p !== null && textTypes.has(p.type) && typeof p.text === "string",
     )
     .map((p) => p.text);
 
@@ -186,6 +196,7 @@ async function* parseCodexUsageJsonl(
   let previousUsageSignature: string | null = null;
   let session = context.session;
   let sawSessionMeta = false;
+  let forkReplayStartedAt: number | null = null;
 
   for await (const line of rl) {
     if (!line.trim()) {
@@ -201,6 +212,20 @@ async function* parseCodexUsageJsonl(
         if (metaSession && !sawSessionMeta) {
           session = metaSession;
           sawSessionMeta = true;
+
+          if (payload?.["thread_source"] === "subagent") {
+            forkReplayStartedAt =
+              uuidV7Timestamp(metaSession) ??
+              timestampMilliseconds(entry["timestamp"]) ??
+              timestampMilliseconds(payload["timestamp"]);
+          }
+        }
+        continue;
+      }
+
+      if (forkReplayStartedAt !== null) {
+        if (isLiveForkTaskStart(entry, payload, forkReplayStartedAt)) {
+          forkReplayStartedAt = null;
         }
         continue;
       }
@@ -351,6 +376,47 @@ function numberValue(value: unknown): number {
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function isLiveForkTaskStart(
+  entry: Record<string, unknown>,
+  payload: Record<string, unknown> | null,
+  forkStartedAt: number,
+): boolean {
+  if (entry["type"] !== "event_msg" || payload?.["type"] !== "task_started") {
+    return false;
+  }
+
+  const taskIdStartedAt = uuidV7Timestamp(stringValue(payload["turn_id"]));
+  if (taskIdStartedAt !== null) {
+    return taskIdStartedAt >= forkStartedAt;
+  }
+
+  const taskStartedAt = timestampMilliseconds(payload["started_at"]);
+  return taskStartedAt !== null && taskStartedAt >= Math.floor(forkStartedAt / 1_000) * 1_000;
+}
+
+function uuidV7Timestamp(value: string | undefined): number | null {
+  const normalized = value?.replaceAll("-", "");
+  if (!normalized || !/^[0-9a-f]{12}7/i.test(normalized)) {
+    return null;
+  }
+
+  const timestamp = Number.parseInt(normalized.slice(0, 12), 16);
+  return Number.isSafeInteger(timestamp) ? timestamp : null;
+}
+
+function timestampMilliseconds(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value >= 1_000_000_000_000 ? value : value * 1_000;
+  }
+
+  if (typeof value === "string") {
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) ? timestamp : null;
+  }
+
+  return null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
