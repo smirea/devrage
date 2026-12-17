@@ -22,7 +22,7 @@ export function claudeAdapter(): Adapter {
   return {
     name: "claude",
     async *messages(options?: AdapterOptions): AsyncGenerator<Message> {
-      for await (const file of discoverClaudeJsonlFiles()) {
+      for await (const file of discoverClaudeJsonlFiles(options?.since)) {
         yield* parseClaudeJsonl(file.filePath, {
           ...file,
           role: options?.role ?? "user",
@@ -31,14 +31,14 @@ export function claudeAdapter(): Adapter {
       }
     },
     async *usage(options?: AdapterOptions): AsyncGenerator<UsageRecord> {
-      for await (const file of discoverClaudeJsonlFiles()) {
+      for await (const file of discoverClaudeJsonlFiles(options?.since)) {
         yield* parseClaudeUsageJsonl(file.filePath, { ...file, since: options?.since });
       }
     },
   };
 }
 
-async function* discoverClaudeJsonlFiles(): AsyncGenerator<{
+async function* discoverClaudeJsonlFiles(since?: Date): AsyncGenerator<{
   filePath: string;
   session: string;
   project: string;
@@ -52,41 +52,39 @@ async function* discoverClaudeJsonlFiles(): AsyncGenerator<{
 
   for (const projectDir of projectDirs) {
     const projectPath = join(CLAUDE_DIR, projectDir);
-    const projectStat = await stat(projectPath);
-    if (!projectStat.isDirectory()) {
-      continue;
+    const entries = await readdir(projectPath, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        const filePath = join(projectPath, entry.name);
+        if (!since || (await modifiedSince(filePath, since))) {
+          yield { filePath, session: entry.name.slice(0, -6), project: projectDir };
+        }
+      }
     }
 
-    const entries = await readdir(projectPath);
-    const jsonlFiles = entries.filter((f) => f.endsWith(".jsonl"));
-
-    for (const file of jsonlFiles) {
-      yield {
-        filePath: join(projectPath, file),
-        session: file.replace(".jsonl", ""),
-        project: projectDir,
-      };
-    }
-
-    // Also check for subagent JSONL files in session subdirectories
-    const subdirs = entries.filter((f) => !f.includes("."));
-    for (const subdir of subdirs) {
-      const subagentsDir = join(projectPath, subdir, "subagents");
-      try {
-        const subFiles = await readdir(subagentsDir);
-        const subJsonl = subFiles.filter((f) => f.endsWith(".jsonl"));
-        for (const file of subJsonl) {
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const subagentsDir = join(projectPath, entry.name, "subagents");
+      const subFiles = await readdir(subagentsDir).catch(() => []);
+      for (const file of subFiles) {
+        const filePath = join(subagentsDir, file);
+        if (file.endsWith(".jsonl") && (!since || (await modifiedSince(filePath, since)))) {
           yield {
-            filePath: join(subagentsDir, file),
-            session: `${subdir}/${file.replace(".jsonl", "")}`,
+            filePath,
+            session: `${entry.name}/${file.slice(0, -6)}`,
             project: projectDir,
           };
         }
-      } catch {
-        // No subagents directory, skip
       }
     }
   }
+}
+
+async function modifiedSince(file: string, since: Date): Promise<boolean> {
+  const info = await stat(file).catch(() => null);
+  return !!info && info.mtime >= since;
 }
 
 async function* parseClaudeJsonl(

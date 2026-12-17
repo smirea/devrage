@@ -27,7 +27,7 @@ export function codexAdapter(): Adapter {
     name: "codex",
     async *messages(options?: AdapterOptions): AsyncGenerator<Message> {
       for (const dir of CODEX_SESSION_DIRS) {
-        for await (const file of discoverCodexSessionFiles(dir)) {
+        for await (const file of discoverCodexSessionFiles(dir, options?.since)) {
           yield* parseCodexJsonl(file.filePath, {
             session: file.session,
             role: options?.role ?? "user",
@@ -39,7 +39,7 @@ export function codexAdapter(): Adapter {
     async *usage(options?: AdapterOptions): AsyncGenerator<UsageRecord> {
       const seenUsage = new Set<string>();
       for (const dir of CODEX_SESSION_DIRS) {
-        for await (const file of discoverCodexSessionFiles(dir)) {
+        for await (const file of discoverCodexSessionFiles(dir, options?.since)) {
           for await (const record of parseCodexUsageJsonl(file.filePath, {
             session: file.session,
             since: options?.since,
@@ -59,6 +59,7 @@ export function codexAdapter(): Adapter {
 
 async function* discoverCodexSessionFiles(
   dir: string,
+  since?: Date,
 ): AsyncGenerator<{ filePath: string; session: string }> {
   let entries: string[];
   try {
@@ -69,11 +70,15 @@ async function* discoverCodexSessionFiles(
 
   for (const entry of entries) {
     const fullPath = join(dir, entry);
-    const entryStat = await stat(fullPath);
+    const entryStat = await stat(fullPath).catch(() => null);
 
-    if (entryStat.isDirectory()) {
-      yield* discoverCodexSessionFiles(fullPath);
-    } else if (entry.endsWith(".jsonl")) {
+    if (entryStat?.isDirectory()) {
+      yield* discoverCodexSessionFiles(fullPath, since);
+    } else if (
+      entryStat?.isFile() &&
+      entry.endsWith(".jsonl") &&
+      (!since || entryStat.mtime >= since)
+    ) {
       yield { filePath: fullPath, session: sessionFromRolloutFileName(entry) };
     }
   }

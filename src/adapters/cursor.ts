@@ -253,7 +253,7 @@ async function* parseCursorStore(
   store: CursorStateStore,
   options?: AdapterOptions,
 ): AsyncGenerator<Message> {
-  const db = await openCursorDb(store.path);
+  const db = await openCursorDb(store.path, options?.since);
   if (!db) {
     return;
   }
@@ -264,10 +264,6 @@ async function* parseCursorStore(
 
     for (const row of rows) {
       try {
-        if (!isCandidateKey(row.key)) {
-          continue;
-        }
-
         const parsed = parseJsonValue(row.value);
         if (parsed === undefined) {
           continue;
@@ -279,11 +275,11 @@ async function* parseCursorStore(
             continue;
           }
 
-          if (options?.since && message.timestamp) {
-            const timestamp = new Date(message.timestamp);
-            if (Number.isFinite(timestamp.getTime()) && timestamp < options.since) {
-              continue;
-            }
+          if (
+            options?.since &&
+            (!message.timestamp || new Date(message.timestamp) < options.since)
+          ) {
+            continue;
           }
 
           const session = message.session ?? `${store.scope}:${row.key}`;
@@ -313,7 +309,7 @@ async function* parseCursorUsageStore(
   store: CursorStateStore,
   options?: AdapterOptions,
 ): AsyncGenerator<UsageRecord> {
-  const db = await openCursorDb(store.path);
+  const db = await openCursorDb(store.path, options?.since);
   if (!db) {
     return;
   }
@@ -335,11 +331,8 @@ async function* parseCursorUsageStore(
           continue;
         }
 
-        if (options?.since && usage.timestamp) {
-          const timestamp = new Date(usage.timestamp);
-          if (Number.isFinite(timestamp.getTime()) && timestamp < options.since) {
-            continue;
-          }
+        if (options?.since && (!usage.timestamp || new Date(usage.timestamp) < options.since)) {
+          continue;
         }
 
         const dedupeKey = `${usage.session ?? ""}\u0000${usage.timestamp ?? ""}\u0000${usage.model ?? ""}\u0000${usage.inputTokens}\u0000${usage.outputTokens}`;
@@ -358,7 +351,16 @@ async function* parseCursorUsageStore(
   }
 }
 
-async function openCursorDb(dbPath: string): Promise<SqliteDatabase | null> {
+async function openCursorDb(dbPath: string, since?: Date): Promise<SqliteDatabase | null> {
+  if (since) {
+    const file = await stat(dbPath).catch(() => null);
+    if (!file || file.mtime < since) {
+      const wal = await stat(`${dbPath}-wal`).catch(() => null);
+      if (!wal?.size || wal.mtime < since) {
+        return null;
+      }
+    }
+  }
   return openReadonlySqliteDatabase(dbPath);
 }
 
@@ -382,7 +384,10 @@ function readStateRows(db: SqliteDatabase): StateRow[] {
         continue;
       }
 
-      const tableRows = db.prepare(`SELECT key, value FROM "${table}"`).all() as {
+      const filter = CANDIDATE_KEY_PREFIXES.map(() => "key GLOB ?").join(" OR ");
+      const tableRows = db
+        .prepare(`SELECT key, value FROM "${table}" WHERE ${filter}`)
+        .all(...CANDIDATE_KEY_PREFIXES.map((prefix) => prefix + "*")) as {
         key: unknown;
         value: unknown;
       }[];
@@ -397,10 +402,6 @@ function readStateRows(db: SqliteDatabase): StateRow[] {
   }
 
   return rows;
-}
-
-function isCandidateKey(key: string): boolean {
-  return CANDIDATE_KEY_PREFIXES.some((prefix) => key === prefix || key.startsWith(prefix));
 }
 
 function parseJsonValue(value: unknown): unknown | undefined {
