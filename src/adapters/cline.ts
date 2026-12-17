@@ -2,7 +2,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Adapter, AdapterOptions, Message } from "./index";
+import type { Adapter, AdapterOptions, Message } from "./index.js";
 
 /**
  * Cline (formerly Claude Dev) stores task history at:

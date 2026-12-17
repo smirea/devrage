@@ -1,7 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index";
+import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index.js";
 
 /**
  * Amp (Sourcegraph) stores threads as JSON files at:

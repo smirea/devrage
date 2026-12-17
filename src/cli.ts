@@ -1,5 +1,5 @@
-import { version } from "../package.json";
-import { cost, scan, slop } from "./commands/scan";
+import manifest from "../package.json" with { type: "json" };
+import { cost, scan, slop } from "./commands/scan.js";
 
 const COMMANDS: Record<string, (args: string[]) => Promise<void>> = {
   cost,
@@ -48,7 +48,7 @@ async function main(): Promise<void> {
   }
 
   if (command === "--version") {
-    console.log(version);
+    console.log(manifest.version);
     process.exit(0);
   }
 

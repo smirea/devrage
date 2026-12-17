@@ -2,8 +2,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Adapter, AdapterOptions, Message } from "./index";
-import { openReadonlySqliteDatabase } from "./sqlite";
+import type { Adapter, AdapterOptions, Message } from "./index.js";
+import { openReadonlySqliteDatabase } from "./sqlite.js";
 
 /**
  * Zed stores AI conversations in two places:

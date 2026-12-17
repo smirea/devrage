@@ -1,13 +1,13 @@
-import { ampAdapter } from "./amp";
-import { claudeAdapter } from "./claude";
-import { clineAdapter } from "./cline";
-import { codexAdapter } from "./codex";
-import { cursorAdapter } from "./cursor";
-import { grokAdapter } from "./grok";
-import { opencodeAdapter } from "./opencode";
-import { piAdapter } from "./pi";
-import { t3codeAdapter } from "./t3code";
-import { zedAdapter } from "./zed";
+import { ampAdapter } from "./amp.js";
+import { claudeAdapter } from "./claude.js";
+import { clineAdapter } from "./cline.js";
+import { codexAdapter } from "./codex.js";
+import { cursorAdapter } from "./cursor.js";
+import { grokAdapter } from "./grok.js";
+import { opencodeAdapter } from "./opencode.js";
+import { piAdapter } from "./pi.js";
+import { t3codeAdapter } from "./t3code.js";
+import { zedAdapter } from "./zed.js";
 
 export interface Message {
   text: string;

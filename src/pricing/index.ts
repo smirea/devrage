@@ -8,7 +8,7 @@ import type {
   PricingMetadata,
   PricingSource,
   UsageRecord,
-} from "../adapters/index";
+} from "../adapters/index.js";
 
 /**
  * Owns API-equivalent token pricing. The models.dev cache is local-only, and

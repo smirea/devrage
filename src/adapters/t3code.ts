@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index";
-import { openReadonlySqliteDatabase, type SqliteDatabase } from "./sqlite";
+import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index.js";
+import { openReadonlySqliteDatabase, type SqliteDatabase } from "./sqlite.js";
 
 /**
  * T3 Code stores server state in SQLite under:

@@ -3,8 +3,8 @@ import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index";
-import { openReadonlySqliteDatabase, type SqliteDatabase } from "./sqlite";
+import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index.js";
+import { openReadonlySqliteDatabase, type SqliteDatabase } from "./sqlite.js";
 
 /**
  * Reads Cursor's VS Code-style state stores read-only. Extraction is limited to

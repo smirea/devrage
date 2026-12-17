@@ -3,7 +3,7 @@ import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import type { Adapter, AdapterOptions, Message } from "./index";
+import type { Adapter, AdapterOptions, Message } from "./index.js";
 
 const GROK_SESSIONS_DIR = join(homedir(), ".grok", "sessions");
 

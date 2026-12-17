@@ -5,13 +5,13 @@ export {
   type Match,
   type Severity,
   type WordEntry,
-} from "./detector/index";
+} from "./detector/index.js";
 export {
   detectSlop,
   type SlopCategory,
   type SlopDetectionResult,
   type SlopMatch,
-} from "./slop/index";
+} from "./slop/index.js";
 export {
   createAdapter,
   allAdapters,
@@ -23,4 +23,4 @@ export {
   type PricingMetadata,
   type PricingSource,
   type UsageRecord,
-} from "./adapters/index";
+} from "./adapters/index.js";

@@ -7,10 +7,10 @@ import {
   type CostModelSummary,
   type CostSummary,
   type PricingSource,
-} from "../adapters/index";
-import { detect } from "../detector/index";
-import { getPricingCachePath, loadPricingCatalog, summarizeUsage } from "../pricing/index";
-import { detectSlop } from "../slop/index";
+} from "../adapters/index.js";
+import { detect } from "../detector/index.js";
+import { getPricingCachePath, loadPricingCatalog, summarizeUsage } from "../pricing/index.js";
+import { detectSlop } from "../slop/index.js";
 
 // ANSI color helpers — no dependencies needed
 const c = {

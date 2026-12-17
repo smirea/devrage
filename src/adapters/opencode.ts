@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index";
-import { openReadonlySqliteDatabase, type SqliteDatabase } from "./sqlite";
+import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index.js";
+import { openReadonlySqliteDatabase, type SqliteDatabase } from "./sqlite.js";
 
 /**
  * OpenCode stores sessions in a SQLite database at:

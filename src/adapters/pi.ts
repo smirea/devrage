@@ -3,7 +3,7 @@ import { readdir, stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index";
+import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index.js";
 
 /**
  * Pi Agent stores sessions as JSONL files at:
