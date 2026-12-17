@@ -4,21 +4,6 @@ import { join } from "node:path";
 import type { Adapter, AdapterOptions, Message, UsageRecord } from "./index.js";
 import { openReadonlySqliteDatabase, type SqliteDatabase } from "./sqlite.js";
 
-/**
- * OpenCode stores sessions in a SQLite database at:
- *   ~/.local/share/opencode/opencode.db
- *
- * Schema:
- *   message: { id, session_id, time_created (epoch ms), time_updated, data (JSON) }
- *   part:    { id, message_id, session_id, time_created, time_updated, data (JSON) }
- *
- * message.data: { "role": "user"|"assistant", "time": {...}, "agent": "...", ... }
- * part.data:    { "type": "text", "text": "the user's message" }
- *
- * Messages carry role="user" or role="assistant" in message.data. Their text is
- * in associated part rows where part.data.type === "text".
- */
-
 function getOpencodeDatabasePath(): string | null {
   // macOS: ~/.local/share/opencode/opencode.db (despite XDG, this is where it actually lives)
   const xdgPath = join(
@@ -85,18 +70,44 @@ async function openOpencodeDb(): Promise<SqliteDatabase | null> {
   return db;
 }
 
+function messageTable(db: SqliteDatabase): "session_message" | "message" | null {
+  const row = db
+    .prepare(`
+    SELECT name FROM sqlite_master
+    WHERE type = 'table' AND name IN ('session_message', 'message')
+    ORDER BY name DESC LIMIT 1
+  `)
+    .get() as { name: "session_message" | "message" } | undefined;
+  return row?.name ?? null;
+}
+
 function* queryMessages(db: SqliteDatabase, options?: AdapterOptions): Generator<Message> {
-  // Query: join message + part, filter to the selected role and text parts.
-  let query = `
-    SELECT
-      m.session_id,
-      m.time_created,
-      json_extract(p.data, '$.text') as text
-    FROM message m
-    JOIN part p ON p.message_id = m.id
-    WHERE json_extract(m.data, '$.role') = ?
-      AND json_extract(p.data, '$.type') = 'text'
-  `;
+  const table = messageTable(db);
+  if (!table) {
+    return;
+  }
+  let query: string;
+  if (table === "session_message") {
+    const text =
+      options?.role === "assistant"
+        ? `(SELECT group_concat(json_extract(value, '$.text'), ' ')
+          FROM json_each(m.data, '$.content')
+          WHERE json_extract(value, '$.type') = 'text')`
+        : "json_extract(m.data, '$.text')";
+    query = `SELECT m.session_id, m.time_created, ${text} AS text
+             FROM session_message m WHERE m.type = ? AND json_valid(m.data)`;
+  } else {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'part'").get()) {
+      return;
+    }
+    query = `
+      SELECT m.session_id, m.time_created, json_extract(p.data, '$.text') AS text
+      FROM message m JOIN part p ON p.message_id = m.id
+      WHERE json_valid(m.data) AND json_valid(p.data)
+        AND json_extract(m.data, '$.role') = ?
+        AND json_extract(p.data, '$.type') = 'text'
+    `;
+  }
 
   const params: unknown[] = [options?.role ?? "user"];
   if (options?.since) {
@@ -113,7 +124,7 @@ function* queryMessages(db: SqliteDatabase, options?: AdapterOptions): Generator
   }[];
 
   for (const row of rows) {
-    if (!row.text || !row.text.trim()) {
+    if (!stringValue(row.text)) {
       continue;
     }
 
@@ -127,7 +138,11 @@ function* queryMessages(db: SqliteDatabase, options?: AdapterOptions): Generator
 
 /** OpenCode assistant messages store provider/model, billed cost, and token usage in message.data. */
 function* queryUsageRecords(db: SqliteDatabase, options?: AdapterOptions): Generator<UsageRecord> {
-  let where = `WHERE json_type(data, '$.tokens') = 'object'`;
+  const table = messageTable(db);
+  if (!table) {
+    return;
+  }
+  let where = `WHERE json_valid(data) AND json_type(data, '$.tokens') = 'object'`;
   const params: unknown[] = [];
 
   if (options?.since) {
@@ -141,14 +156,14 @@ function* queryUsageRecords(db: SqliteDatabase, options?: AdapterOptions): Gener
       session_id,
       time_created,
       COALESCE(json_extract(data, '$.providerID'), json_extract(data, '$.model.providerID')) AS provider,
-      COALESCE(json_extract(data, '$.modelID'), json_extract(data, '$.model.modelID')) AS model,
+      COALESCE(json_extract(data, '$.modelID'), json_extract(data, '$.model.modelID'), json_extract(data, '$.model.id')) AS model,
       json_extract(data, '$.cost') AS billed_cost,
       json_extract(data, '$.tokens.input') AS input_tokens,
       json_extract(data, '$.tokens.output') AS output_tokens,
       json_extract(data, '$.tokens.reasoning') AS reasoning_tokens,
       json_extract(data, '$.tokens.cache.read') AS cache_read_tokens,
       json_extract(data, '$.tokens.cache.write') AS cache_write_tokens
-    FROM message
+    FROM ${table}
     ${where}
     ORDER BY time_created ASC
   `)
