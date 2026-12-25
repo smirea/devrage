@@ -142,7 +142,7 @@ export function clineAdapter(): Adapter {
   };
 }
 
-function extractText(content: unknown): string | null {
+export function extractText(content: unknown): string | null {
   if (typeof content === "string") {
     return content;
   }

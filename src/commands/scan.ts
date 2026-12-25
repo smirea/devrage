@@ -181,19 +181,13 @@ interface CostReportData {
 }
 
 interface HistogramData {
-  buckets: HistogramBucket[];
+  buckets: DayStats[];
   barPositions: number[];
   chartWidth: number;
   xLabels: HistogramLabel[];
   totalBuckets: number;
-  visibleBuckets: number;
   max: number;
   unit: string;
-}
-
-interface HistogramBucket {
-  messages: number;
-  rageMessages: number;
 }
 
 interface HistogramLabel {
@@ -460,10 +454,11 @@ function printTimeCharts(dayStats: Map<string, DayStats>): void {
 }
 
 function printHistogram(title: string, histogram: HistogramData): void {
+  const shown = histogram.buckets.length;
   const bucketLabel =
-    histogram.totalBuckets > histogram.visibleBuckets
-      ? `last ${histogram.visibleBuckets} of ${histogram.totalBuckets} ${pluralize(histogram.unit, histogram.totalBuckets)}`
-      : `${histogram.visibleBuckets} ${pluralize(histogram.unit, histogram.visibleBuckets)}`;
+    histogram.totalBuckets > shown
+      ? `last ${shown} of ${histogram.totalBuckets} ${pluralize(histogram.unit, histogram.totalBuckets)}`
+      : `${shown} ${pluralize(histogram.unit, shown)}`;
   const yAxisWidth = yAxisLabelWidth(histogram.max);
 
   console.log("");
@@ -508,7 +503,7 @@ function buildDayHistogram(statsByDay: Map<string, DayStats>, width: number): Hi
 
 function buildHistogramData(
   labels: string[],
-  buckets: HistogramBucket[],
+  buckets: DayStats[],
   totalBuckets: number,
   unit: string,
   maxWidth: number,
@@ -523,7 +518,6 @@ function buildHistogramData(
     chartWidth,
     xLabels: xAxisLabels(labels, barPositions),
     totalBuckets,
-    visibleBuckets: buckets.length,
     max,
     unit,
   };
@@ -541,7 +535,7 @@ function histogramRow(histogram: HistogramData, row: number): string {
   return cells.join("");
 }
 
-function histogramCell(bucket: HistogramBucket, max: number, row: number): string {
+function histogramCell(bucket: DayStats, max: number, row: number): string {
   if (bucket.messages <= 0 || max <= 0) {
     return " ";
   }

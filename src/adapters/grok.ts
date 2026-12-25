@@ -3,6 +3,7 @@ import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { extractText } from "./cline.js";
 import type { Adapter, AdapterOptions, Message } from "./index.js";
 
 const GROK_SESSIONS_DIR = join(homedir(), ".grok", "sessions");
@@ -177,28 +178,6 @@ async function* parseChatHistory(
       };
     } catch {}
   }
-}
-
-function extractText(content: unknown): string | null {
-  if (typeof content === "string") {
-    return content;
-  }
-
-  if (!Array.isArray(content)) {
-    return null;
-  }
-
-  const parts = content
-    .filter(
-      (part): part is { type: string; text: string } =>
-        typeof part === "object" &&
-        part !== null &&
-        part.type === "text" &&
-        typeof part.text === "string",
-    )
-    .map((part) => part.text);
-
-  return parts.length > 0 ? parts.join(" ") : null;
 }
 
 function extractTimestamp(entry: GrokChatEntry): string | null {
